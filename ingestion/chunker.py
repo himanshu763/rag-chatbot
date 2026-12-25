@@ -54,6 +54,7 @@ class Chunker:
             return []
 
         chunks, current, cur_tok = [], [], 0
+        n_overlap = 0  # how many sentences at the start of `current` repeat the previous chunk
         for sent in sentences:
             st = _approx_tokens(sent)
             if cur_tok + st > settings.chunk_size and current:
@@ -67,11 +68,25 @@ class Chunker:
                     overlap.insert(0, s)
                     ot += t
                 current, cur_tok = overlap, ot
+                n_overlap = len(overlap)
             current.append(sent)
             cur_tok += st
 
-        if current and len(current) > 0 and _approx_tokens(" ".join(current)) >= settings.min_chunk_size:
-            chunks.append(self._make(current, heading, base_meta))
+        # Tail handling. Never drop new text just because it is short:
+        #  - a short section (e.g. a one-line FAQ answer) becomes its own chunk;
+        #  - a short tail after earlier chunks is merged into the last chunk.
+        new_sents = current[n_overlap:]
+        if new_sents:
+            if not chunks or _approx_tokens(" ".join(current)) >= settings.min_chunk_size:
+                chunks.append(self._make(current, heading, base_meta))
+            else:
+                last = chunks[-1]
+                merged = (last.text + " " + " ".join(new_sents)).strip()
+                chunks[-1] = Chunk(
+                    chunk_id=last.chunk_id,
+                    text=merged,
+                    metadata={**last.metadata, "char_count": len(merged)},
+                )
         return chunks
 
     @staticmethod

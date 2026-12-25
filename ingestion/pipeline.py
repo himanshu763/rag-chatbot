@@ -5,6 +5,7 @@ Schema v2: documents store raw text; enriched text used only for embedding.
 """
 from __future__ import annotations
 import logging
+import re
 import chromadb
 from openai import AzureOpenAI, OpenAI
 
@@ -18,7 +19,25 @@ _SCHEMA_VERSION = "2"
 
 # ── singleton clients ─────────────────────────────────────────────────────────
 _embed_client: OpenAI | None = None
-_collection: chromadb.Collection | None = None
+_chroma_client = None
+_collections: dict[str, chromadb.Collection] = {}
+
+_BRAND_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def normalize_brand(brand: str | None) -> str:
+    """Lower-case slug used as the brand key everywhere (collection, BM25 cache, sessions)."""
+    b = _BRAND_RE.sub("-", (brand or settings.brand or "default").strip().lower()).strip("-_")
+    return b or "default"
+
+
+def collection_name_for(brand: str | None) -> str:
+    """Chroma collection for a brand. "default" keeps the original collection name
+    so existing knowledge bases keep working without re-ingesting."""
+    b = normalize_brand(brand)
+    if b == "default":
+        return settings.collection_name
+    return f"{settings.collection_name}__{b}"[:63]
 
 
 def _get_embed_client() -> OpenAI:
@@ -47,19 +66,26 @@ def get_embeddings(texts: list[str]) -> list[list[float]]:
     return [item.embedding for item in response.data]
 
 
-def get_collection() -> chromadb.Collection:
-    global _collection
-    if _collection is None:
+def _get_chroma_client():
+    global _chroma_client
+    if _chroma_client is None:
         import os
         os.environ["ANONYMIZED_TELEMETRY"] = "False"
         abs_path = os.path.abspath(settings.chroma_dir)
         files = os.listdir(abs_path) if os.path.exists(abs_path) else ["<directory missing>"]
         logger.debug("ChromaDB path: %s  contents: %s", abs_path, files)
-        client = chromadb.PersistentClient(path=abs_path)
-        _collection = client.get_or_create_collection(
-            name=settings.collection_name, metadata={"hnsw:space": "cosine"},
+        _chroma_client = chromadb.PersistentClient(path=abs_path)
+    return _chroma_client
+
+
+def get_collection(brand: str | None = None) -> chromadb.Collection:
+    """One collection per brand, so one client's bot never answers from another's pages."""
+    name = collection_name_for(brand)
+    if name not in _collections:
+        _collections[name] = _get_chroma_client().get_or_create_collection(
+            name=name, metadata={"hnsw:space": "cosine"},
         )
-    return _collection
+    return _collections[name]
 
 
 def _migrate_schema_if_needed(col: chromadb.Collection) -> None:
@@ -106,9 +132,13 @@ def _enrich(chunk: Chunk) -> str:
 
 # ── pipeline ─────────────────────────────────────────────────────────────────
 class IngestionPipeline:
-    def __init__(self):
+    def __init__(self, brand: str | None = None):
+        self.brand = normalize_brand(brand)
         self.chunker = Chunker()
-        _migrate_schema_if_needed(get_collection())
+        _migrate_schema_if_needed(self._col())
+
+    def _col(self) -> chromadb.Collection:
+        return get_collection(self.brand)
 
     def ingest_url(self, url: str) -> dict:
         loader, _ = get_loader(url)
@@ -128,7 +158,7 @@ class IngestionPipeline:
         if not doc.text.strip():
             return {"source": source_key, "status": "empty", "chunks": 0}
 
-        col = get_collection()
+        col = self._col()
 
         # Skip if content unchanged (same source_hash stored)
         try:
@@ -166,6 +196,7 @@ class IngestionPipeline:
                 "source_hash": doc.content_hash,         # whole-document hash for skip check
                 "schema_version": _SCHEMA_VERSION,
                 "parent_text": c.parent_text or "",
+                "brand": self.brand,
             } for c in chunks],
         )
         logger.info("Stored %d chunks from %s", len(chunks), source_key)
@@ -177,7 +208,7 @@ class IngestionPipeline:
         }
 
     def _remove_source(self, source_key: str):
-        col = get_collection()
+        col = self._col()
         try:
             existing = col.get(where={"source": {"$eq": source_key}})
             if existing and existing["ids"]:
@@ -186,7 +217,7 @@ class IngestionPipeline:
             logger.exception("Failed to remove old chunks for source: %s", source_key)
 
     def list_sources(self) -> list[dict]:
-        col = get_collection()
+        col = self._col()
         try:
             data = col.get(include=["metadatas"])
             sources: dict[str, dict] = {}
@@ -206,7 +237,7 @@ class IngestionPipeline:
 
     def total_chunks(self) -> int:
         try:
-            return get_collection().count()
+            return self._col().count()
         except Exception:
             logger.exception("total_chunks failed")
             return 0

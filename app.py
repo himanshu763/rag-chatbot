@@ -10,7 +10,8 @@ import time
 import traceback
 import uuid
 import streamlit as st
-from ingestion.pipeline import IngestionPipeline
+from config import settings
+from ingestion.pipeline import IngestionPipeline, normalize_brand
 from llm_client import LLMClient
 from orchestrator import Orchestrator, Confidence, CONF_META, OrchestratorResult
 from session_store import SessionStore
@@ -27,14 +28,13 @@ _warmup_status: dict = {}          # module-level: persists across Streamlit rer
 _warmup_thread: threading.Thread | None = None
 
 
-def _run_warmup() -> None:
-    from config import settings
+def _run_warmup(brand: str) -> None:
     from retrieval.engine import _get_bm25_index, _get_llm_rerank_client, _get_reranker
 
     reranker_fn = (
         _get_llm_rerank_client if settings.reranker_type == "llm" else _get_reranker
     )
-    for key, fn in [("bm25", _get_bm25_index), ("reranker", reranker_fn)]:
+    for key, fn in [("bm25", lambda: _get_bm25_index(brand)), ("reranker", reranker_fn)]:
         try:
             fn()
             _warmup_status[key] = "ready"
@@ -105,6 +105,15 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
+# ── Brand ─────────────────────────────────────────────────────────────────────
+# Which brand's knowledge base to use: ?brand=shyaway in the URL, else BRAND in .env.
+BRAND = normalize_brand(st.query_params.get("brand") or settings.brand)
+if st.session_state.get("brand") != BRAND:
+    for _k in ("pipeline", "orchestrator", "store", "sessions", "current_session"):
+        st.session_state.pop(_k, None)
+    st.session_state.brand = BRAND
+
+
 # ── Session state init ────────────────────────────────────────────────────────
 def _new_session_id() -> str:
     return uuid.uuid4().hex[:8]
@@ -114,7 +123,7 @@ def init_state():
     if "pipeline" not in st.session_state:
         logger.info("Initialising IngestionPipeline...")
         try:
-            st.session_state.pipeline = IngestionPipeline()
+            st.session_state.pipeline = IngestionPipeline(brand=BRAND)
             logger.info("IngestionPipeline ready. Chunks in DB: %d", st.session_state.pipeline.total_chunks())
         except Exception:
             logger.exception("IngestionPipeline init failed")
@@ -125,7 +134,7 @@ def init_state():
         logger.info("Initialising LLMClient + Orchestrator...")
         try:
             llm = LLMClient()
-            st.session_state.orchestrator = Orchestrator(llm)
+            st.session_state.orchestrator = Orchestrator(llm, brand=BRAND)
             logger.info("Orchestrator ready (model=%s)", llm.model)
         except Exception:
             logger.exception("LLMClient/Orchestrator init failed")
@@ -135,14 +144,14 @@ def init_state():
     global _warmup_thread
     if _warmup_thread is None:
         _warmup_status.update({"bm25": "loading", "reranker": "loading"})
-        _warmup_thread = threading.Thread(target=_run_warmup, daemon=True)
+        _warmup_thread = threading.Thread(target=_run_warmup, args=(BRAND,), daemon=True)
         _warmup_thread.start()
         logger.info("Background warm-up started (BM25 + reranker)")
 
     if "store" not in st.session_state:
         logger.info("Initialising SessionStore...")
         try:
-            st.session_state.store = SessionStore()
+            st.session_state.store = SessionStore(brand=BRAND)
             logger.info("SessionStore ready")
         except Exception:
             logger.exception("SessionStore init failed")
@@ -186,6 +195,7 @@ current_session = sessions[current_id]
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## 🧠 RAG Chatbot")
+    st.caption(f"Brand: **{BRAND}**  ·  switch with `?brand=<name>` in the URL")
     st.markdown("---")
 
     # ── Chat sessions ─────────────────────────────────────────────────────────

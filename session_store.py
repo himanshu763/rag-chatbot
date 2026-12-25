@@ -49,19 +49,29 @@ def _deserialize_message(doc: dict) -> dict:
 
 
 class SessionStore:
-    def __init__(self):
+    """Sessions are kept per brand, so one brand's chats never show under another."""
+
+    def __init__(self, brand: str = "default"):
+        self.brand = brand
         self._client = MongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=3000)
         db = self._client[settings.mongodb_db]
         self._col: Collection = db["chat_sessions"]
         # Ping forces connection — raises immediately if MongoDB unreachable
         self._client.admin.command("ping")
         self._col.create_index([("updated_at", ASCENDING)])
+        self._col.create_index([("brand", ASCENDING)])
+
+    def _brand_filter(self) -> dict:
+        if self.brand == "default":
+            # sessions saved before brands existed belong to "default"
+            return {"$or": [{"brand": "default"}, {"brand": {"$exists": False}}]}
+        return {"brand": self.brand}
 
     def load_all(self) -> dict[str, dict]:
         """Return {session_id: {name, messages}} sorted by creation time."""
         sessions: dict[str, dict] = {}
         try:
-            for doc in self._col.find({}, sort=[("created_at", ASCENDING)]):
+            for doc in self._col.find(self._brand_filter(), sort=[("created_at", ASCENDING)]):
                 sid = doc["_id"]
                 sessions[sid] = {
                     "name": doc.get("name", sid),
@@ -77,6 +87,7 @@ class SessionStore:
             self._col.update_one(
                 {"_id": session_id},
                 {"$set": {
+                    "brand": self.brand,
                     "name": session["name"],
                     "messages": [_serialize_message(m) for m in session["messages"]],
                     "updated_at": datetime.now(timezone.utc),

@@ -112,8 +112,9 @@ def _fast_classify(query: str) -> Intent | None:
 
 # ── Orchestrator ─────────────────────────────────────────────────────────────
 class Orchestrator:
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMClient, brand: str | None = None):
         self.llm = llm
+        self.brand = brand  # which brand's knowledge base to answer from
 
     def process(self, user_msg: str, history: list[dict] | None = None) -> OrchestratorResult:
         """Sync processing — returns full result."""
@@ -145,9 +146,9 @@ class Orchestrator:
             logger.info("rewritten query=%r", query)
 
         # 4. retrieve
-        results = hybrid_retrieve(query)
-        logger.info("retrieve returned %d results, top_score=%.3f",
-                    len(results), results[0].score if results else 0.0)
+        results = hybrid_retrieve(query, brand=self.brand)
+        logger.info("retrieve returned %d results, top_relevance=%.3f",
+                    len(results), self._top_relevance(results))
 
         # 5. confidence
         conf = self._assess_confidence(results)
@@ -156,8 +157,8 @@ class Orchestrator:
         # 6. fallback on NONE
         if conf == Confidence.NONE:
             logger.warning(
-                "NONE confidence — top_score=%.4f threshold=%.4f — no answer returned",
-                results[0].score if results else 0.0,
+                "NONE confidence — top_relevance=%.4f threshold=%.4f — no answer returned",
+                self._top_relevance(results),
                 settings.similarity_threshold,
             )
             return OrchestratorResult(
@@ -172,7 +173,8 @@ class Orchestrator:
             src = r.metadata.get("title", r.metadata.get("source", "?"))
             sec = r.metadata.get("section_title", "")
             preview = (r.text[:120] + "…") if len(r.text) > 120 else r.text
-            logger.debug("  [%d] score=%.4f src=%s sec=%s | %s", i, r.score, src, sec, preview)
+            logger.debug("  [%d] rrf=%.4f relevance=%.4f src=%s sec=%s | %s",
+                         i, r.score, r.relevance or 0.0, src, sec, preview)
         context = self._assemble_context(results)
         logger.debug("--- Context sent to LLM (%d chars) ---\n%s", len(context), context)
 
@@ -209,13 +211,13 @@ class Orchestrator:
             return
 
         query = self._rewrite(user_msg, conv_ctx) if intent == Intent.FOLLOW_UP else user_msg
-        results = hybrid_retrieve(query)
+        results = hybrid_retrieve(query, brand=self.brand)
         conf = self._assess_confidence(results)
 
         if conf == Confidence.NONE:
             logger.warning(
-                "NONE confidence — top_score=%.4f threshold=%.4f — no answer returned",
-                results[0].score if results else 0.0,
+                "NONE confidence — top_relevance=%.4f threshold=%.4f — no answer returned",
+                self._top_relevance(results),
                 settings.similarity_threshold,
             )
             msg = "I don't have enough information in my knowledge base to answer that. Could you rephrase, or ask about a topic covered in my sources?"
@@ -232,7 +234,8 @@ class Orchestrator:
             src = r.metadata.get("title", r.metadata.get("source", "?"))
             sec = r.metadata.get("section_title", "")
             preview = (r.text[:120] + "…") if len(r.text) > 120 else r.text
-            logger.debug("  [%d] score=%.4f src=%s sec=%s | %s", i, r.score, src, sec, preview)
+            logger.debug("  [%d] rrf=%.4f relevance=%.4f src=%s sec=%s | %s",
+                         i, r.score, r.relevance or 0.0, src, sec, preview)
         context = self._assemble_context(results)
         logger.debug("--- Context sent to LLM (%d chars) ---\n%s", len(context), context)
         system = SYSTEM_PROMPT.format(
@@ -279,22 +282,36 @@ class Orchestrator:
             return query
 
     @staticmethod
+    def _top_relevance(results: list[SearchResult]) -> float:
+        return max((r.relevance or 0.0) for r in results) if results else 0.0
+
+    @staticmethod
     def _assess_confidence(results: list[SearchResult]) -> Confidence:
+        """Judge confidence on absolute query↔chunk similarity.
+
+        The old version used RRF scores, which only reflect rank order: the top
+        result always scored >= 0.5, so NONE/LOW never happened and almost every
+        answer was HIGH, even for questions the knowledge base can't answer.
+        """
         if not results:
             return Confidence.NONE
-        top = results[0].score
-        avg = sum(r.score for r in results) / len(results)
+        rel = sorted(((r.relevance or 0.0) for r in results), reverse=True)
+        top = rel[0]
+        second = rel[1] if len(rel) > 1 else 0.0
+        logger.info("relevance top=%.3f second=%.3f (none<%.2f low<%.2f high>=%.2f)",
+                    top, second, settings.similarity_threshold,
+                    settings.low_confidence_threshold, settings.high_confidence_threshold)
         if top < settings.similarity_threshold:
             return Confidence.NONE
         if top < settings.low_confidence_threshold:
             return Confidence.LOW
-        if top >= settings.low_confidence_threshold and avg > settings.low_confidence_threshold:
+        if top >= settings.high_confidence_threshold and second >= settings.low_confidence_threshold:
             return Confidence.HIGH
         return Confidence.MEDIUM
 
     @staticmethod
     def _assemble_context(results: list[SearchResult]) -> str:
-        results_sorted = sorted(results, key=lambda r: r.score, reverse=True)  # most relevant first
+        results_sorted = list(results)  # already in final (reranked) order, most relevant first
         blocks, tokens = [], 0
         for i, r in enumerate(results_sorted, 1):
             text = r.parent_text if r.parent_text else r.text
@@ -323,7 +340,7 @@ class Orchestrator:
                     "source": key,
                     "title": r.metadata.get("title", key),
                     "section": r.metadata.get("section_title", ""),
-                    "score": round(r.score, 3),
+                    "score": round(r.relevance if r.relevance is not None else r.score, 3),
                 })
         return sources
 

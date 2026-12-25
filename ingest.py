@@ -1,6 +1,9 @@
 """
 CLI ingestion script.
 Reads data/urls.txt (or data/web_urls.txt) and all supported files in data/ → embeds → stores in ChromaDB.
+
+Per brand:  python ingest.py --brand shyaway --data-dir data/shyaway
+(each brand gets its own collection; the default brand uses data/ and the original collection)
 """
 from __future__ import annotations
 import argparse
@@ -60,11 +63,12 @@ def _log_result(r: dict, label: str) -> None:
         logger.warning("  ? %s  [status=%s]", title, status)
 
 
-def load_urls() -> list[str]:
+def load_urls(data_dir: Path = DATA_DIR) -> list[str]:
+    url_files = (data_dir / "urls.txt", data_dir / "web_urls.txt")
     seen: dict[str, str] = {}  # dedup_key → first stored URL
     urls: list[str] = []
 
-    for url_file in URLS_FILES:
+    for url_file in url_files:
         if not url_file.exists():
             continue
         for lineno, raw in enumerate(url_file.read_text(encoding="utf-8").splitlines(), 1):
@@ -94,25 +98,26 @@ def load_urls() -> list[str]:
     return urls
 
 
-def load_files() -> list[Path]:
-    if not DATA_DIR.exists():
+def load_files(data_dir: Path = DATA_DIR) -> list[Path]:
+    if not data_dir.exists():
         return []
     return [
-        f for f in DATA_DIR.iterdir()
+        f for f in data_dir.iterdir()
         if f.is_file()
         and f.suffix.lower() in SUPPORTED_EXTENSIONS
         and f.name not in {p.name for p in URLS_FILES}
     ]
 
 
-def run(urls: list[str], files: list[Path]) -> None:
-    from ingestion.pipeline import IngestionPipeline
+def run(urls: list[str], files: list[Path], brand: str | None = None) -> None:
+    from ingestion.pipeline import IngestionPipeline, collection_name_for, normalize_brand
 
     if not urls and not files:
-        logger.warning("Nothing to ingest. Add URLs to data/urls.txt or drop files in data/")
+        logger.warning("Nothing to ingest. Add URLs to urls.txt / web_urls.txt or drop files in the data folder")
         sys.exit(0)
 
-    pipeline = IngestionPipeline()
+    pipeline = IngestionPipeline(brand=brand)
+    logger.info("Brand: %s  →  collection: %s", normalize_brand(brand), collection_name_for(brand))
     results = []
 
     for url in urls:
@@ -149,12 +154,17 @@ def main() -> None:
     parser.add_argument("--file", metavar="FILE", nargs="*", help="Extra files to ingest (in addition to data/ folder)")
     parser.add_argument("--urls-only", action="store_true", help="Skip files, only process URLs")
     parser.add_argument("--files-only", action="store_true", help="Skip URLs, only process files")
+    parser.add_argument("--brand", metavar="NAME", default=None,
+                        help="Brand to ingest into (own knowledge base). Default: BRAND in .env, else 'default'")
+    parser.add_argument("--data-dir", metavar="DIR", default=None,
+                        help="Folder with this brand's web_urls.txt and files (default: data/)")
     args = parser.parse_args()
 
-    urls = ([] if args.files_only else load_urls()) + (args.url or [])
-    files = ([] if args.urls_only else load_files()) + [Path(f) for f in (args.file or [])]
+    data_dir = Path(args.data_dir) if args.data_dir else DATA_DIR
+    urls = ([] if args.files_only else load_urls(data_dir)) + (args.url or [])
+    files = ([] if args.urls_only else load_files(data_dir)) + [Path(f) for f in (args.file or [])]
 
-    run(urls, files)
+    run(urls, files, brand=args.brand)
 
 
 if __name__ == "__main__":

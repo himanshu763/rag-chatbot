@@ -18,9 +18,15 @@ class Settings:
     # Retrieval
     top_k: int = 10
     final_k: int = 5
-    similarity_threshold: float = 0.25
-    low_confidence_threshold: float = 0.40
     rrf_k: int = 60
+
+    # Confidence — judged on absolute cosine similarity between the query and the
+    # best retrieved chunks (NOT on RRF scores, which are rank-based and always high).
+    # Defaults are starting points for text-embedding-3-large; tune with real queries
+    # by watching the "relevance=" log lines.
+    similarity_threshold: float = field(default_factory=lambda: float(os.getenv("CONF_NONE_BELOW", "0.30")))
+    low_confidence_threshold: float = field(default_factory=lambda: float(os.getenv("CONF_LOW_BELOW", "0.40")))
+    high_confidence_threshold: float = field(default_factory=lambda: float(os.getenv("CONF_HIGH_FROM", "0.50")))
 
     # Provider: "openai" or "azure"
     llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai").lower())
@@ -58,6 +64,10 @@ class Settings:
     # Storage — ChromaDB
     chroma_dir: str = "./chroma_db"
     collection_name: str = "rag_chunks"
+
+    # Brand (tenant). Each brand gets its own ChromaDB collection, BM25 index and
+    # chat sessions. "default" keeps using the original "rag_chunks" collection.
+    brand: str = field(default_factory=lambda: os.getenv("BRAND", "default"))
 
     # Storage — MongoDB
     mongodb_uri: str = field(default_factory=lambda: os.getenv("MONGODB_URI", "mongodb://localhost:27017"))

@@ -118,6 +118,23 @@ python ingest.py --files-only
 python ingest.py --url https://example.com/page --file ./other/doc.pdf
 ```
 
+### Several brands (one knowledge base each)
+
+Each brand gets its own ChromaDB collection, keyword index and chat sessions, so one
+client's bot never answers from another client's pages.
+
+```bash
+# data/shyaway/web_urls.txt holds that brand's URLs (files can sit in the same folder)
+python ingest.py --brand shyaway --data-dir data/shyaway
+
+# chat with it
+streamlit run app.py        # then open http://localhost:8501/?brand=shyaway
+# or set BRAND=shyaway in .env
+```
+
+Without `--brand`, everything goes to the `default` brand, which keeps using the
+original `rag_chunks` collection, so existing data still works.
+
 ### 3. Verify
 
 ```bash
@@ -126,6 +143,14 @@ python -c "from ingestion.pipeline import IngestionPipeline; p = IngestionPipeli
 ```
 
 Ingestion is **idempotent** — re-running the same source replaces its old chunks, no duplicates.
+
+---
+
+### Offline checks
+
+```bash
+python tests/test_fixes.py   # no API key or ChromaDB needed (uses in-memory fakes)
+```
 
 ---
 
@@ -172,7 +197,7 @@ rag_chatbot/
 1. **Intent classify** — FACTUAL / COMPARISON / FOLLOW_UP / OUT_OF_SCOPE / GREETING
 2. **Query rewrite** — resolve pronouns using conversation history
 3. **Hybrid retrieve** — vector search + BM25 keyword search → RRF fusion → cross-encoder rerank
-4. **Confidence score** — HIGH / MEDIUM / LOW / NONE based on retrieval scores
+4. **Confidence score** — HIGH / MEDIUM / LOW / NONE based on the absolute cosine similarity between the question and the best chunks (thresholds in `.env`)
 5. **Fallback decision** — NONE → skip LLM, return "I don't know" (saves cost, prevents hallucination)
 6. **Context assemble** — dedupe, order, format chunks within token budget
 7. **LLM generate** — stream Claude's response grounded in the context
